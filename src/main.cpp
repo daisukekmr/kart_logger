@@ -1,5 +1,6 @@
-// カート用テレメトリーロガー
-//  段階(2): microSD への記録 (config.txt / セッションフォルダ / imu.csv / event.csv / meta.txt)
+// カート用テレメトリーロガー (SPEC.md)
+//  - 電源オンで microSD / IMU / GPS を初期化し、測位を待たずに記録を始める
+//  - IMU 100Hz (imu.cpp, コア1) / GPS 10Hz (gps.cpp, コア0) / microSD 書き込み (storage.cpp, コア0)
 //  - 短押し: event.csv に marker を記録し、画面を 1 秒白く光らせる
 //  - 2 秒長押し: 記録停止 <-> 新しいセッション開始
 #include <M5Unified.h>
@@ -73,8 +74,8 @@ void loop() {
   if (millis() - last_stat >= 1000) {
     last_stat = millis();
     g_last_stats = imu::takeStats();
-    Serial.printf("[imu] n=%lu dt=%.2f..%.2fms err=%lu drop=%lu sd=%d S%04d | [gps] %s %dHz sats=%d fix=%d\n",
-                  (unsigned long)g_last_stats.count, g_last_stats.min_us / 1000.0f, g_last_stats.max_us / 1000.0f,
+    Serial.printf("[t=%lu] [imu] n=%lu dt=%.2f..%.2fms err=%lu drop=%lu sd=%d S%04d | [gps] %s %dHz sats=%d fix=%d\n",
+                  (unsigned long)millis(), (unsigned long)g_last_stats.count, g_last_stats.min_us / 1000.0f, g_last_stats.max_us / 1000.0f,
                   (unsigned long)g_last_stats.read_errors, (unsigned long)imu::dropped(), (int)st,
                   storage::sessionNo(), gps::portInfo(), gps::epochsPerSec(), gps::sats(), (int)gps::fixed());
   }
