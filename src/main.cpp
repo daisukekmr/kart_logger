@@ -7,6 +7,7 @@
 #include "config.h"
 #include "imu.h"
 #include "storage.h"
+#include "gps.h"
 #include "ui.h"
 
 static char g_mac_id[8];
@@ -24,6 +25,8 @@ void setup() {
   cfg.serial_baudrate = 115200;
   M5.begin(cfg);
   btStop();  // Bluetooth は使わない (Wi-Fi は起動しない)
+  // microSD を CS 線なし (公式チュートリアルどおり CS=-1) で使うと出る警告を止める
+  esp_log_level_set("gpio", ESP_LOG_NONE);
 
   M5.BtnA.setHoldThresh(LONG_PRESS_MS);
   ui::begin();
@@ -45,6 +48,8 @@ void setup() {
   // 3. 計測タスクと書き込みタスクを開始 (GPS の測位は待たない)
   if (g_imu_ok) imu::startTask();
   storage::start(set, imu::accRangeG(), imu::gyrRangeDps());
+  // 4. GPS (接続の判別と 10Hz 設定は GPS タスクの中で行い、毎回の起動で送る)
+  gps::start();
 }
 
 void loop() {
@@ -68,10 +73,10 @@ void loop() {
   if (millis() - last_stat >= 1000) {
     last_stat = millis();
     g_last_stats = imu::takeStats();
-    Serial.printf("[imu] n=%lu dt=%.2f..%.2fms err=%lu drop=%lu sd=%d S%04d\n", (unsigned long)g_last_stats.count,
-                  g_last_stats.min_us / 1000.0f, g_last_stats.max_us / 1000.0f,
+    Serial.printf("[imu] n=%lu dt=%.2f..%.2fms err=%lu drop=%lu sd=%d S%04d | [gps] %s %dHz sats=%d fix=%d\n",
+                  (unsigned long)g_last_stats.count, g_last_stats.min_us / 1000.0f, g_last_stats.max_us / 1000.0f,
                   (unsigned long)g_last_stats.read_errors, (unsigned long)imu::dropped(), (int)st,
-                  storage::sessionNo());
+                  storage::sessionNo(), gps::portInfo(), gps::epochsPerSec(), gps::sats(), (int)gps::fixed());
   }
 
   // 画面は 5Hz で更新
@@ -81,18 +86,18 @@ void loop() {
     char m1[24], m2[24];
     ui::View v;
     v.device_id = storage::deviceId();
-    v.sats = -1;
-    v.fix = false;
+    v.sats = gps::sats();
+    v.fix = gps::fixed();
     v.elapsed_s = 0;
     v.msg = m1;
     v.msg2 = m2;
     m2[0] = 0;
     switch (st) {
       case storage::Status::Recording:
-        v.state = ui::State::RecNoFix;
+        v.state = gps::fixed() ? ui::State::RecFix : ui::State::RecNoFix;
         v.elapsed_s = (millis() - storage::sessionStartMs()) / 1000;
-        snprintf(m1, sizeof(m1), "S%04d", storage::sessionNo());
-        snprintf(m2, sizeof(m2), "dt %.1f-%.1fms", g_last_stats.min_us / 1000.0f, g_last_stats.max_us / 1000.0f);
+        snprintf(m1, sizeof(m1), "S%04d GPS %dHz", storage::sessionNo(), gps::epochsPerSec());
+        snprintf(m2, sizeof(m2), "%s", gps::linkOk() ? gps::portInfo() : "NO GPS DATA");
         break;
       case storage::Status::Stopped:
         v.state = ui::State::Stopped;

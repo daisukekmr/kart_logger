@@ -1,6 +1,7 @@
 #include "storage.h"
 #include "config.h"
 #include "imu.h"
+#include "gps.h"
 #include <SPI.h>
 #include <SD.h>
 #include <atomic>
@@ -11,7 +12,9 @@
 namespace {
 
 constexpr int SD_SCK = 7, SD_MISO = 8, SD_MOSI = 6, SD_CS = -1;
-constexpr uint32_t SD_FREQ_FAST = 25000000;
+// 公式例は 25MHz だが、重ねたボード・大容量カードでの安定を優先して 10MHz にする
+// (必要な書き込み量は毎秒 10KB 程度で、10MHz でも十分に余裕がある)
+constexpr uint32_t SD_FREQ_FAST = 10000000;
 constexpr uint32_t SD_FREQ_SAFE = 4000000;
 
 constexpr uint32_t LOOP_MS        = 50;     // 書き込みタスクの周期
@@ -33,6 +36,13 @@ std::atomic<uint32_t> s_session_start{0};
 File f_imu, f_gps, f_evt;
 char s_dir[24];
 uint32_t s_drop_base = 0;
+uint32_t s_gps_drop_base = 0;
+char s_first_fix_utc[26] = "";
+uint32_t s_first_fix_t = 0;
+bool s_meta_dirty = false;
+uint32_t s_lost_imu = 0;     // 書き込み失敗で失ったサンプル数
+uint32_t s_lost_gps = 0;
+uint32_t s_recoveries = 0;   // 書き込み失敗から同じセッションに復帰した回数
 
 // メインループ -> 書き込みタスク
 struct EventMsg { uint32_t t_ms; char type[12]; char note[32]; };
@@ -46,15 +56,23 @@ char* s_line = nullptr;
 void setError(const char* why) {
   strlcpy(s_err, why, sizeof(s_err));
   s_status = storage::Status::Error;
-  Serial.printf("[sd] ERROR: %s\n", why);
+  s_session = 0;
+  Serial.printf("[sd] ERROR: %s (t=%lu)\n", why, (unsigned long)millis());
 }
 
 bool mount() {
   if (s_mounted) { SD.end(); s_mounted = false; }
-  if (SD.begin(SD_CS, s_spi, SD_FREQ_FAST) || (SD.end(), SD.begin(SD_CS, s_spi, SD_FREQ_SAFE))) {
-    if (SD.cardType() != CARD_NONE) { s_mounted = true; return true; }
-    SD.end();
+  uint32_t freq = SD_FREQ_FAST;
+  bool ok = SD.begin(SD_CS, s_spi, freq);
+  if (!ok) { SD.end(); freq = SD_FREQ_SAFE; ok = SD.begin(SD_CS, s_spi, freq); }
+  if (ok && SD.cardType() != CARD_NONE) {
+    s_mounted = true;
+    Serial.printf("[sd] mounted %luMHz size=%lluMB (t=%lu)\n", (unsigned long)(freq / 1000000),
+                  SD.cardSize() / (1024 * 1024), (unsigned long)millis());
+    return true;
   }
+  SD.end();
+  Serial.printf("[sd] mount failed (t=%lu)\n", (unsigned long)millis());
   return false;
 }
 
@@ -143,9 +161,13 @@ void writeMeta(const char* end_reason) {
   f.printf("acc_range_g=%d\n", s_act_acc);
   f.printf("gyr_range_dps=%d\n", s_act_gyr);
   f.printf("imu_period_ms=%d\n", IMU_PERIOD_MS);
-  f.printf("first_fix_utc=\n");       // 段階(3)で記入
-  f.printf("first_fix_t_ms=\n");      // 段階(3)で記入
-  f.printf("dropped_imu_samples=%lu\n", (unsigned long)(imu::dropped() - s_drop_base));
+  f.printf("first_fix_utc=%s\n", s_first_fix_utc);
+  if (s_first_fix_utc[0]) f.printf("first_fix_t_ms=%lu\n", (unsigned long)s_first_fix_t);
+  else                    f.printf("first_fix_t_ms=\n");
+  f.printf("dropped_imu_samples=%lu\n", (unsigned long)(imu::dropped() - s_drop_base + s_lost_imu));
+  f.printf("dropped_gps_rows=%lu\n", (unsigned long)(gps::dropped() - s_gps_drop_base + s_lost_gps));
+  f.printf("sd_recoveries=%lu\n", (unsigned long)s_recoveries);
+  f.printf("gps_port=%s\n", gps::portInfo());
   f.printf("updated_t_ms=%lu\n", (unsigned long)millis());
   f.printf("end=%s\n", end_reason);
   f.close();
@@ -160,8 +182,23 @@ void closeFiles() {
 void discardPending() {
   ImuSample s;
   while (imu::pop(s)) {}
+  GpsRow g;
+  while (gps::pop(g)) {}
   EventMsg m;
   while (xQueueReceive(s_evq, &m, 0) == pdTRUE) {}
+}
+
+// gps.csv の 1 行。測位前の列は空欄にする
+int formatGps(char* o, size_t cap, const GpsRow& r) {
+  int n = snprintf(o, cap, "%lu,%s,", (unsigned long)r.t_ms, r.utc);
+  if (r.has_pos) n += snprintf(o + n, cap - n, "%.7f,%.7f,", r.lat, r.lon); else n += snprintf(o + n, cap - n, ",,");
+  if (r.has_speed) n += snprintf(o + n, cap - n, "%.2f,", r.speed_kmh); else n += snprintf(o + n, cap - n, ",");
+  if (r.has_course) n += snprintf(o + n, cap - n, "%.1f,", r.course_deg); else n += snprintf(o + n, cap - n, ",");
+  if (r.has_alt) n += snprintf(o + n, cap - n, "%.1f,", r.alt_m); else n += snprintf(o + n, cap - n, ",");
+  if (r.has_sats) n += snprintf(o + n, cap - n, "%d,", r.sats); else n += snprintf(o + n, cap - n, ",");
+  if (r.has_hdop) n += snprintf(o + n, cap - n, "%.2f,", r.hdop); else n += snprintf(o + n, cap - n, ",");
+  n += snprintf(o + n, cap - n, "%d\n", r.fix);
+  return n;
 }
 
 bool openSession() {
@@ -171,10 +208,31 @@ bool openSession() {
   snprintf(base, sizeof(base), "/%s", s_set.device_id);
   if (!SD.exists(base) && !SD.mkdir(base)) { setError("MKDIR FAIL"); return false; }
 
+  // 電源投入直後のカードは最初の書き込みだけ失敗することがある (実機で確認)。
+  // 番号が飛ばないよう、同じ番号で少し待ってやり直す。
   int no = nextSessionNo(base);
-  if (no > 9999) { setError("SESSION FULL"); return false; }
-  snprintf(s_dir, sizeof(s_dir), "%s/S%04d", base, no);
-  if (!SD.mkdir(s_dir)) { setError("MKDIR FAIL"); return false; }
+  bool made = false;
+  for (int attempt = 0; attempt < 5 && !made; attempt++) {
+    if (no > 9999) { setError("SESSION FULL"); return false; }
+    snprintf(s_dir, sizeof(s_dir), "%s/S%04d", base, no);
+    if (SD.mkdir(s_dir)) { made = true; break; }
+    // 「失敗」と返っても実際にはできていることがある。空のフォルダならそのまま使う
+    File d = SD.open(s_dir);
+    if (d && d.isDirectory()) {
+      File e = d.openNextFile();
+      bool empty = !e;
+      if (e) e.close();
+      d.close();
+      Serial.printf("[sd] mkdir %s reported fail, exists empty=%d\n", s_dir, (int)empty);
+      if (empty) { made = true; break; }
+      no++;  // 中身のある同名フォルダがあるときだけ次の番号へ
+    } else {
+      if (d) d.close();
+      Serial.printf("[sd] mkdir %s failed, retry\n", s_dir);
+      delay(200);
+    }
+  }
+  if (!made) { setError("MKDIR FAIL"); return false; }
 
   char p[40];
   snprintf(p, sizeof(p), "%s/imu.csv", s_dir);   f_imu = SD.open(p, FILE_WRITE);
@@ -189,8 +247,13 @@ bool openSession() {
   // 開始前に貯まったサンプルは捨て、ここから数え直す
   discardPending();
   s_drop_base = imu::dropped();
+  s_gps_drop_base = gps::dropped();
+  s_first_fix_utc[0] = 0;
+  s_first_fix_t = 0;
+  s_lost_imu = s_lost_gps = s_recoveries = 0;
   s_session = no;
   s_session_start = millis();
+  if (gps::fixed()) f_evt.printf("%lu,gps_fix,at_start\n", (unsigned long)millis());
   writeMeta("running");
   f_imu.flush(); f_gps.flush(); f_evt.flush();
 
@@ -210,16 +273,36 @@ void stopSession(const char* reason) {
 bool drainAndWrite() {
   // IMU
   size_t n = 0;
+  uint32_t pending = 0;  // バッファ内の行数 (書き込み失敗時に「失った数」として数える)
   ImuSample s;
   while (imu::pop(s)) {
     n += snprintf(s_line + n, LINEBUF - n, "%lu,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f\n",
                   (unsigned long)s.t_ms, s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
+    pending++;
     if (n > LINEBUF - 128) {
-      if (f_imu.write((const uint8_t*)s_line, n) != n) return false;
-      n = 0;
+      if (f_imu.write((const uint8_t*)s_line, n) != n) { s_lost_imu += pending; return false; }
+      n = 0; pending = 0;
     }
   }
-  if (n && f_imu.write((const uint8_t*)s_line, n) != n) return false;
+  if (n && f_imu.write((const uint8_t*)s_line, n) != n) { s_lost_imu += pending; return false; }
+
+  // GPS
+  n = 0; pending = 0;
+  GpsRow g;
+  while (gps::pop(g)) {
+    n += formatGps(s_line + n, LINEBUF - n, g);
+    pending++;
+    if (!s_first_fix_utc[0] && g.fix > 0 && g.utc[0]) {  // このセッションで最初に測位した時刻
+      strlcpy(s_first_fix_utc, g.utc, sizeof(s_first_fix_utc));
+      s_first_fix_t = g.t_ms;
+      s_meta_dirty = true;
+    }
+    if (n > LINEBUF - 256) {
+      if (f_gps.write((const uint8_t*)s_line, n) != n) { s_lost_gps += pending; return false; }
+      n = 0; pending = 0;
+    }
+  }
+  if (n && f_gps.write((const uint8_t*)s_line, n) != n) { s_lost_gps += pending; return false; }
 
   // イベント
   EventMsg m;
@@ -227,6 +310,21 @@ bool drainAndWrite() {
     int k = snprintf(s_line, LINEBUF, "%lu,%s,%s\n", (unsigned long)m.t_ms, m.type, m.note);
     if (f_evt.write((const uint8_t*)s_line, k) != (size_t)k) return false;
   }
+  return true;
+}
+
+// 一時的な書き込み失敗から、同じセッションのファイルの続きに復帰する
+bool reopenSession() {
+  closeFiles();
+  if (!mount()) return false;
+  char p[40];
+  snprintf(p, sizeof(p), "%s/imu.csv", s_dir);   f_imu = SD.open(p, FILE_APPEND);
+  snprintf(p, sizeof(p), "%s/gps.csv", s_dir);   f_gps = SD.open(p, FILE_APPEND);
+  snprintf(p, sizeof(p), "%s/event.csv", s_dir); f_evt = SD.open(p, FILE_APPEND);
+  if (!f_imu || !f_gps || !f_evt) { closeFiles(); return false; }
+  s_recoveries++;
+  s_meta_dirty = true;
+  Serial.printf("[sd] recovered into %s (t=%lu)\n", s_dir, (unsigned long)millis());
   return true;
 }
 
@@ -243,14 +341,17 @@ void writerTask(void*) {
         s_session = 0;
         s_status = storage::Status::Stopped;
       } else if (!drainAndWrite()) {
-        closeFiles();
-        setError("SD WRITE FAIL");
-        next_retry = now + RETRY_MS;
+        Serial.printf("[sd] write failed (t=%lu)\n", (unsigned long)now);
+        if (!reopenSession()) { closeFiles(); setError("SD WRITE FAIL"); next_retry = now + RETRY_MS; }
       } else if (now - last_flush >= FLUSH_MS) {
         last_flush = now;
         f_imu.flush(); f_gps.flush(); f_evt.flush();
-        if (!cardAlive()) { closeFiles(); setError("NO SD CARD"); next_retry = now + RETRY_MS; }
-        else if (now - last_meta >= META_MS) { last_meta = now; writeMeta("running"); }
+        if (!cardAlive()) {
+          Serial.printf("[sd] card check failed (t=%lu)\n", (unsigned long)now);
+          if (!reopenSession()) { closeFiles(); setError("NO SD CARD"); next_retry = now + RETRY_MS; }
+        } else if (s_meta_dirty || now - last_meta >= META_MS) {
+          last_meta = now; s_meta_dirty = false; writeMeta("running");
+        }
       }
     } else if (st == storage::Status::Stopped) {
       discardPending();
@@ -262,7 +363,9 @@ void writerTask(void*) {
     } else {  // Init / Error: 5 秒ごとに再試行
       discardPending();
       if ((int32_t)(now - next_retry) >= 0) {
-        if (!mount()) setError("NO SD CARD");
+        // 起動直後は loadSettings() でつないだ状態をそのまま使う (二重につなぎ直さない)
+        bool ready = (st == storage::Status::Init && s_mounted) || mount();
+        if (!ready) setError("NO SD CARD");
         else if (openSession()) { last_flush = last_meta = now; }
         next_retry = now + RETRY_MS;
       }
