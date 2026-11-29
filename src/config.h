@@ -1,6 +1,6 @@
 #pragma once
 
-#define FW_VERSION "1.0.1"
+#define FW_VERSION "1.0.2"
 
 // IMU レンジの初期値 (SPEC 5章)。段階(2)以降は config.txt で上書きできるようにする。
 #define DEFAULT_ACC_RANGE_G   8

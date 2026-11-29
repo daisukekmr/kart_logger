@@ -5,6 +5,8 @@
 #include <SPI.h>
 #include <SD.h>
 #include <atomic>
+#include <sys/time.h>
+#include <time.h>
 
 // ATOMIC TF カードリーダー + AtomS3R (M5Stack 公式チュートリアル):
 //   SCK=G7, MISO=G8, MOSI=G6, CS なし(-1), 25MHz
@@ -38,6 +40,26 @@ char s_dir[24];
 uint32_t s_drop_base = 0;
 uint32_t s_gps_drop_base = 0;
 char s_first_fix_utc[26] = "";
+
+// 本体の時計を GPS の UTC に合わせる (起動ごとに最初の測位で 1 回)。
+// microSD のファイルの更新日時はこの時計から付く (TZ を JST にしてあるので日本時間)。
+// 測位前に作ったフォルダ・ファイルの日時は 1980/01/01 のまま。
+bool s_clock_set = false;
+void syncClock(const char* utc) {   // "2026-11-29T04:11:03.0Z"
+  if (s_clock_set) return;
+  int y, mo, d, h, mi, s;
+  if (sscanf(utc, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) != 6 || y < 2024) return;
+  // 暦日から 1970-01-01 からの日数 (グレゴリオ暦)
+  int yy = y - (mo <= 2), era = yy / 400, yoe = yy - era * 400;
+  int doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  long days = (long)era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468;
+  timeval tv = { (time_t)(days * 86400L + h * 3600L + mi * 60L + s), 0 };
+  settimeofday(&tv, nullptr);
+  setenv("TZ", "JST-9", 1);
+  tzset();
+  s_clock_set = true;
+  Serial.printf("[sd] clock set from GPS %s\n", utc);
+}
 uint32_t s_first_fix_t = 0;
 bool s_meta_dirty = false;
 uint32_t s_lost_imu = 0;     // 書き込み失敗で失ったサンプル数
@@ -292,6 +314,7 @@ bool drainAndWrite() {
   while (gps::pop(g)) {
     n += formatGps(s_line + n, LINEBUF - n, g);
     pending++;
+    if (g.fix > 0 && g.utc[0]) syncClock(g.utc);
     if (!s_first_fix_utc[0] && g.fix > 0 && g.utc[0]) {  // このセッションで最初に測位した時刻
       strlcpy(s_first_fix_utc, g.utc, sizeof(s_first_fix_utc));
       s_first_fix_t = g.t_ms;
