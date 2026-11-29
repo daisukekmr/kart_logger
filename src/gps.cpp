@@ -189,8 +189,13 @@ bool detect() {
     while ((int32_t)(until - millis()) > 0) {
       if (readLine()) {
         s_cur = p;
-        // 向きが確定したので送信線を有効にする (通信を止めずに配線だけ切り替える)
-        U.setPins(p.rx, p.tx);
+        // 向きが確定したので送信線を有効にする。
+        // setPins() は「ピン番号が前と同じ」だと何もしないため、上の pinMode(INPUT) で外れた
+        // 送信線がつながらないままになる (v1.0.0 の不具合: GPS に設定が届かず 1Hz のまま)。
+        // UART を開き直して、送受信の両方を確実につなぐ。
+        U.end();
+        U.setRxBufferSize(4096);
+        U.begin(p.baud, SERIAL_8N1, p.rx, p.tx);
         if (p.baud != 115200) {          // 115200bps に切り替える
           sendCmd("PCAS01,5");
           delay(100);
