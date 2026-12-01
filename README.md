@@ -133,3 +133,7 @@ gyr_range_dps=500
 - microSD の通信速度は 10MHz(公式例は 25MHz。安定を優先)。
 - ライブラリ: M5Unified 0.3.0 / M5GFX 0.3.0、Arduino-ESP32 2.0.16(platform espressif32@6.7.0)。
 - Wi-Fi と Bluetooth は使いません。
+
+## ライセンス
+
+MIT ライセンスです。詳しくは [LICENSE](LICENSE) を見てください。
